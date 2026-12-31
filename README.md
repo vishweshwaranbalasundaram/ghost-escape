@@ -165,4 +165,4 @@ Hand tracking runs in your browser. The page doesn't record your webcam video or
 
 ## Author
 
-**Soben** · [LinkedIn](https://www.linkedin.com/in/soben-sree-arv-9456a638a) · [Instagram](https://www.instagram.com/creative_efx)
+**Vishweshwaran V (Soben)** · [LinkedIn](https://www.linkedin.com/in/vishweshwaran-v-448a393a9) · [Instagram](https://www.instagram.com/creative_efx)
