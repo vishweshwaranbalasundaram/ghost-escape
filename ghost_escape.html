@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ghost Escape</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #050304; overflow: hidden; color: #f3e9e6;
+    font: 15px/1.45 "Segoe UI", system-ui, sans-serif; }
+  canvas#stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #panel { position: fixed; left: 24px; bottom: 24px; width: 300px; padding: 18px; background: #120b0cee;
+    border: 1px solid #3a2325; border-radius: 6px; }
+  #panel h1 { font-size: 18px; font-weight: 600; margin: 0 0 12px; }
+  #panel button { display: block; width: 100%; min-height: 40px; margin: 0 0 8px; padding: 8px 12px; text-align: left;
+    font: inherit; color: #f3e9e6; background: #26171a; border: 1px solid #54302f; border-radius: 4px; cursor: pointer; }
+  #panel button:hover { background: #38201f; }
+  #panel button:focus-visible { outline: 2px solid #ff8a70; outline-offset: 2px; }
+  #status { min-height: 22px; margin: 4px 0 10px; color: #ffb3a1; }
+  #keys { margin: 0; color: #b39d99; font-size: 13px; }
+  #keys b { color: #f3e9e6; font-weight: 600; }
+  #side { position: fixed; right: 24px; bottom: 24px; display: flex; flex-direction: column; gap: 10px; align-items: flex-end; }
+  #cam { width: 180px; border-radius: 6px; transform: scaleX(-1); display: none; }
+  #led { width: 180px; height: 180px; border-radius: 6px; background: #0a0607; }
+  body.clean #panel, body.clean #side { display: none; }
+  body.clean { cursor: none; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="panel">
+  <h1>Ghost Escape</h1>
+  <button id="bCam">1. Turn on hand tracking</button>
+  <button id="bUsb">2. Connect the Arduino</button>
+  <div id="status" role="status">Drag the ghost with your mouse to try it.</div>
+  <p id="keys"><b>H</b> hide this panel &nbsp;<b>F</b> full screen<br>
+  <b>S</b> matrix on left or right &nbsp;<b>C</b> LED colour<br>
+  <b>R</b> rotate matrix &nbsp;<b>M</b> flip matrix<br>
+  <b>Space</b> test the jump</p>
+</div>
+<div id="side"><video id="cam" muted playsinline></video><canvas id="led" width="180" height="180"></canvas></div>
+
+<script type="module">
+import * as THREE from "three";
+import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
+
+const VISION = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0";
+const HAND_MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+// ---------- TUNE THESE ----------
+const PINCH_ON = 0.30;    // higher = pinch triggers more easily
+const PINCH_OFF = 0.45;   // higher = harder to drop him by accident
+const REACH = 0.14;       // higher = less hand movement needed to reach the edges
+const EXIT_ZONE = 0.93;   // how far across the screen before he jumps out
+// --------------------------------
+
+const COLOURS = ["#ff2a1c", "#25e05a", "#2b7bff", "#ffb01f", "#f2f4ff"];
+const $ = id => document.getElementById(id);
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const say = text => { $("status").textContent = text; };
+
+const saved = (() => { try { return JSON.parse(localStorage.getItem("ghost")) || {}; } catch { return {}; } })();
+const cfg = { side: 1, rotate: 0, mirror: false, colour: 0, ...saved };
+const save = () => { try { localStorage.setItem("ghost", JSON.stringify(cfg)); } catch {} };
+
+/* ---------- the ghost, as 8x8 pixels: same drawing on screen and on the LEDs ---------- */
+function sprite({ look = 0, eyes = "open", mouth = false, foot = 0 } = {}) {
+  const g = ["..####..", ".######.", "########", "########", "########", "########", "########",
+    foot ? "##.##.##" : "#.##.##."].map(r => [...r].map(c => c === "#"));
+  if (eyes === "sleep") for (const c of [1, 2, 5, 6]) g[3][c] = false;
+  else for (const c of [2 + look, 5 + look]) { g[3][c] = false; if (eyes === "open") g[2][c] = false; }
+  if (mouth) g[5][3] = g[5][4] = false;
+  return g;
+}
+const blank = () => Array.from({ length: 8 }, () => Array(8).fill(false));
+function shifted(g, dx, dy) {
+  return blank().map((row, y) => row.map((_, x) => !!g[y - dy]?.[x - dx]));
+}
+
+/* ---------- scene ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas: $("stage"), antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+renderer.toneMapping = THREE.NeutralToneMapping;
+const scene = new THREE.Scene();
+scene.background = new THREE.Color("#050304");
+const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+camera.position.z = 20;
+const key = new THREE.DirectionalLight("#ffffff", 1.7); key.position.set(-5, 8, 10);
+const rim = new THREE.DirectionalLight("#ffd2c4", 0.8); rim.position.set(8, -2, -3);
+scene.add(key, rim, new THREE.AmbientLight("#ffffff", 1.1));
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.3, 0.45, 0.2);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+// wall of unlit LEDs behind him
+const GAP = 0.85, COLS = 60, ROWS = 26, WALL_Z = -4;
+const wall = new THREE.InstancedMesh(new THREE.CircleGeometry(0.27, 20), new THREE.MeshBasicMaterial(), COLS * ROWS);
+const dots = [];
+const M = new THREE.Matrix4(), Q = new THREE.Quaternion(), P = new THREE.Vector3(), S = new THREE.Vector3(), COL = new THREE.Color();
+for (let i = 0; i < COLS * ROWS; i++) {
+  const d = { x: (i % COLS - (COLS - 1) / 2) * GAP, y: (Math.floor(i / COLS) - (ROWS - 1) / 2) * GAP };
+  dots.push(d);
+  wall.setMatrixAt(i, M.makeTranslation(d.x, d.y, WALL_Z));
+  wall.setColorAt(i, COL.set(0));
+}
+wall.frustumCulled = false;
+scene.add(wall);
+
+// ghost voxels
+const CELL = 0.5, LAYERS = 3, COUNT = 64 * LAYERS;
+const body = new THREE.MeshStandardMaterial({ roughness: 0.35 });
+const ghostMesh = new THREE.InstancedMesh(new RoundedBoxGeometry(CELL * 0.92, CELL * 0.92, CELL * 0.92, 3, 0.09), body, COUNT);
+ghostMesh.frustumCulled = false;
+scene.add(ghostMesh);
+const noise = Array.from({ length: COUNT }, () => Math.random());
+
+// fingertip markers
+const ringGeo = new THREE.RingGeometry(0.2, 0.27, 32);
+const tips = [0, 1].map(() => {
+  const m = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: "#ffffff", transparent: true, depthTest: false }));
+  m.visible = false; m.renderOrder = 5; scene.add(m); return m;
+});
+
+const tint = new THREE.Color();
+function applyColour() {
+  tint.set(COLOURS[cfg.colour]);
+}
+applyColour();
+
+let halfW = 12, halfH = 7;
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  composer.setPixelRatio(renderer.getPixelRatio());
+  composer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  halfH = Math.tan(THREE.MathUtils.degToRad(20)) * 20;
+  halfW = halfH * camera.aspect;
+}
+addEventListener("resize", resize);
+resize();
+
+/* ---------- sound ---------- */
+let audio;
+function wakeAudio() { audio ??= new AudioContext(); audio.resume(); }
+function tone(from, to, dur, vol = 0.12, type = "triangle", delay = 0) {
+  if (!audio) return;
+  const t = audio.currentTime + delay, o = audio.createOscillator(), g = audio.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(from, t);
+  o.frequency.exponentialRampToValueAtTime(to, t + dur);
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(audio.destination);
+  o.start(t); o.stop(t + dur);
+}
+const sfx = {
+  grab: () => tone(420, 880, 0.12),
+  drop: () => tone(520, 240, 0.18),
+  leave: () => { tone(240, 1900, 0.5, 0.12, "sawtooth"); },
+  land: () => { tone(160, 45, 0.35, 0.35, "sine"); tone(1200, 500, 0.15, 0.08); },
+  back: () => tone(1700, 300, 0.4, 0.12, "sawtooth"),
+  knock: () => tone(210, 90, 0.07, 0.3, "sine"),
+};
+
+/* ---------- pointer: one hand or the mouse ---------- */
+const hand = { seen: false, down: false, x: 0, y: 0, vx: 0, vy: 0, a: [0, 0], b: [0, 0], lastSeen: -9, mouse: true };
+let freshPinch = false;
+function moveHand(x, y, now) {
+  const dt = Math.max(0.008, now - (hand.t || now - 0.016));
+  if (hand.seen) {
+    hand.vx = lerp(hand.vx, (x - hand.x) / dt, 0.35);
+    hand.vy = lerp(hand.vy, (y - hand.y) / dt, 0.35);
+  } else hand.vx = hand.vy = 0;
+  Object.assign(hand, { x, y, t: now, seen: true, lastSeen: now });
+}
+const time = () => performance.now() / 1000;
+const stage = $("stage");
+const mousePos = e => [(e.clientX / innerWidth * 2 - 1) * halfW, -(e.clientY / innerHeight * 2 - 1) * halfH];
+stage.addEventListener("pointerdown", e => {
+  wakeAudio();
+  if (!hand.mouse) return;
+  stage.setPointerCapture(e.pointerId);
+  moveHand(...mousePos(e), time()); hand.down = freshPinch = true;
+});
+stage.addEventListener("pointermove", e => { if (hand.mouse) moveHand(...mousePos(e), time()); });
+stage.addEventListener("pointerup", () => { if (hand.mouse) hand.down = false; });
+stage.addEventListener("pointercancel", () => { if (hand.mouse) hand.down = false; });
+
+let tracker, lastVideo = -1;
+$("bCam").onclick = async () => {
+  wakeAudio();
+  $("bCam").disabled = true;
+  try {
+    say("Starting the webcam...");
+    const video = $("cam");
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, frameRate: { ideal: 60 } } });
+    await video.play();
+    video.style.display = "block";
+    say("Loading hand tracking...");
+    const { HandLandmarker, FilesetResolver } = await import(`${VISION}/vision_bundle.mjs`);
+    const files = await FilesetResolver.forVisionTasks(`${VISION}/wasm`);
+    const make = delegate => HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: HAND_MODEL, delegate }, runningMode: "VIDEO", numHands: 1 });
+    tracker = await make("GPU").catch(() => make("CPU"));
+    hand.mouse = false; hand.seen = hand.down = false;
+    say("Hand tracking is on. Pinch the ghost.");
+  } catch (err) {
+    say("Hand tracking failed: " + err.message);
+    $("bCam").disabled = false;
+  }
+};
+
+function readHand(now) {
+  const video = $("cam");
+  if (!tracker || video.currentTime === lastVideo) return;
+  lastVideo = video.currentTime;
+  const lm = tracker.detectForVideo(video, performance.now()).landmarks[0];
+  if (!lm) return;
+  const asp = video.videoWidth / video.videoHeight;
+  const dist = (i, j) => Math.hypot((lm[i].x - lm[j].x) * asp, lm[i].y - lm[j].y);
+  const pinch = dist(4, 8) / Math.max(0.01, dist(0, 9));
+  const map = p => [((1 - p.x - REACH) / (1 - 2 * REACH) * 2 - 1) * halfW, -((p.y - REACH) / (1 - 2 * REACH) * 2 - 1) * halfH];
+  const a = map(lm[4]), b = map(lm[8]);
+  const k = hand.seen ? 0.55 : 1;   // smoothing
+  hand.a = a.map((v, i) => lerp(hand.a[i], v, k));
+  hand.b = b.map((v, i) => lerp(hand.b[i], v, k));
+  moveHand((hand.a[0] + hand.b[0]) / 2, (hand.a[1] + hand.b[1]) / 2, now);
+  if (!hand.down && pinch < PINCH_ON) hand.down = freshPinch = true;
+  else if (hand.down && pinch > PINCH_OFF) hand.down = false;
+}
+
+/* ---------- behaviour ---------- */
+const ghost = { state: "free", since: 0, x: 0, y: 0, vx: 0, vy: 0, swing: 0, swingV: 0, thrown: -9, blinkAt: 2, look: 0 };
+const ripples = [];
+let gridFade = 1;
+function go(state, now) { ghost.state = state; ghost.since = now; }
+const ripple = (x, y, now) => { ripples.push({ x, y, t: now }); if (ripples.length > 5) ripples.shift(); };
+
+function leave(now) { go("leaving", now); sfx.leave(); ripple(cfg.side * halfW, ghost.y, now); }
+function comeBack(now) {
+  go("returning", now); sfx.back();
+  ripple(cfg.side * halfW, hand.y, now);
+  ghost.x = cfg.side * (halfW - 3); ghost.y = clamp(hand.seen ? hand.y : 0, -halfH + 3, halfH - 3);
+  ghost.vx = ghost.vy = ghost.swing = ghost.swingV = 0;
+}
+
+const JUMP = 0.55;
+let knocks = 0;
+function update(now, dt) {
+  if (hand.seen && !hand.mouse && now - hand.lastSeen > 0.3) {
+    // hand left the camera: near the exit that means "carried out", elsewhere it means "dropped"
+    if (ghost.state === "held" && hand.x * cfg.side > halfW * 0.7) leave(now);
+    hand.seen = hand.down = false;
+  }
+  const g = ghost, t = now - g.since, side = cfg.side;
+  const px = g.x;
+
+  if (g.state === "free") {
+    if (freshPinch && Math.hypot(hand.x - g.x, hand.y - g.y) < 3.4) { go("held", now); sfx.grab(); ripple(g.x, g.y, now); }
+    const flung = now - g.thrown < 1.5 && g.vx * side > 8;      // a real throw toward the matrix keeps flying
+    const recovering = flung ? 0 : clamp((now - g.thrown) / 1.6), drag = flung ? 0.2 : 1.6;
+    const tx = Math.sin(now * 0.45) * halfW * 0.42, ty = Math.sin(now * 0.9) * halfH * 0.25;
+    g.vx += ((tx - g.x) * 2.2 * recovering - g.vx * drag) * dt;
+    g.vy += ((ty - g.y) * 2.2 * recovering - g.vy * 1.6) * dt;
+    g.x += g.vx * dt; g.y += g.vy * dt;
+    if (g.x * side > halfW - 2.2 && g.vx * side > 4 && now - g.thrown < 1.5) leave(now);     // thrown out
+    if (Math.abs(g.x) > halfW - 2) { g.x = Math.sign(g.x) * (halfW - 2); if (g.x * g.vx > 0) g.vx *= -0.6; }
+    if (Math.abs(g.y) > halfH - 2) { g.y = Math.sign(g.y) * (halfH - 2); if (g.y * g.vy > 0) g.vy *= -0.6; }
+  } else if (g.state === "held") {
+    const k = 1 - Math.exp(-22 * dt);
+    g.x = lerp(g.x, hand.x, k); g.y = lerp(g.y, hand.y - 1.7, k);
+    if (hand.x * side > halfW * EXIT_ZONE) leave(now);
+    else if (!hand.down) {
+      go("free", now); sfx.drop(); g.thrown = now;
+      g.vx = clamp(hand.vx, -45, 45); g.vy = clamp(hand.vy, -45, 45);
+    }
+  } else if (g.state === "leaving" && t > JUMP) {
+    go("led", now); sfx.land(); knocks = 0;
+  } else if (g.state === "led") {
+    if (freshPinch && hand.x * side > halfW * 0.45 && t > 1.1) comeBack(now);
+    const k = Math.floor((t - 3.6) / 0.4);
+    if (t > 3.6 && t < 6 && !calling() && k >= knocks) { knocks = k + 1; sfx.knock(); }
+  } else if (g.state === "returning") {
+    if (hand.down) { const k = 1 - Math.exp(-14 * dt); g.x = lerp(g.x, hand.x, k); g.y = lerp(g.y, hand.y - 1.7, k); }
+    if (t > JUMP) { go(hand.down ? "held" : "free", now); g.thrown = now - 1; }
+  }
+  freshPinch = false;
+
+  // he swings when carried
+  const speed = (g.x - px) / Math.max(dt, 0.001);
+  g.swingV += (-speed * 0.05 - g.swing * 60 * 0.6 - g.swingV * 5) * dt * (g.state === "held" ? 1 : 0.8) - speed * 0.012 * dt * 60 * 0.4;
+  g.swing = clamp(g.swing + g.swingV * dt, -0.8, 0.8);
+  if (now > g.blinkAt + 0.13) g.blinkAt = now + 1.5 + Math.random() * 3;
+}
+// hand is near the matrix side while he is trapped there
+const calling = () => hand.seen && !hand.mouse && hand.x * cfg.side > halfW * 0.45;
+
+/* ---------- LED matrix frame ---------- */
+function ledFrame(now) {
+  const g = ghost, t = now - g.since, side = cfg.side;
+  const from = -side;                       // side of the matrix nearest the laptop
+  const out = blank();
+  if (g.state === "held") {                 // pixels near the laptop flicker as he gets close
+    const near = clamp((g.x * side / halfW - 0.45) / 0.45);
+    for (let y = 0; y < 8; y++) for (let d = 0; d < 3; d++)
+      if (Math.random() < near * 0.35 / (d + 1)) out[y][from < 0 ? d : 7 - d] = true;
+    return out;
+  }
+  if (g.state === "returning") {
+    if (t > 0.4) return out;
+    return shifted(sprite({ look: from, mouth: true }), Math.round(from * 9 * (t / 0.4)), 0);
+  }
+  if (g.state !== "led") return out;
+
+  if (t < 0.55) {                           // burst
+    const r = t * 17, ox = from < 0 ? -1 : 8;
+    return out.map((row, y) => row.map((_, x) =>
+      t > 0.47 || Math.abs(Math.hypot(x - ox, y - 3.5) - r) < 1.2 || Math.random() < 0.18));
+  }
+  if (t < 1.1) {                            // tumbles in, overshoots, settles
+    const p = (t - 0.55) / 0.55;
+    const dx = p < 0.6 ? lerp(from * 8, -from * 2, p / 0.6) : lerp(-from * 2, 0, (p - 0.6) / 0.4);
+    return shifted(sprite({ eyes: "blink", mouth: true }), Math.round(dx), 0);
+  }
+  const foot = Math.floor(now * 4) % 2, eyes = now > g.blinkAt ? "blink" : "open";
+  if (calling()) return shifted(sprite({ look: from, mouth: foot, foot, eyes }), 0, -foot);
+  if (t < 3.6) return sprite({ look: [from, -from, from, -from, 0][Math.floor((t - 1.1) / 0.5)], foot, eyes });
+  if (t < 6) return shifted(sprite({ look: from, foot }), (t - 3.6) % 0.4 < 0.14 ? from : 0, 0);
+  if (t < 8.5) return shifted(sprite({ mouth: true, look: foot ? 1 : -1, foot: Math.floor(now * 12) % 2 }), Math.floor(now * 14) % 2 ? 1 : -1, 0);
+  if (t < 9.7) return sprite({ eyes: "blink" });
+  return shifted(sprite({ eyes: "sleep" }), 0, Math.sin(now * 2) > 0 ? 1 : 0);
+}
+
+/* ---------- USB link to led_face.ino ---------- */
+let port, writer, ready = false, writing = false, lastKey = "", lastSent = 0;
+$("bUsb").onclick = async () => {
+  wakeAudio();
+  if (!("serial" in navigator)) return say("This browser can't use USB. Open the page in Chrome or Edge.");
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    writer = port.writable.getWriter();
+    $("bUsb").disabled = true;
+    say("Waking up the Arduino...");
+    setTimeout(() => { ready = true; say("Arduino connected."); }, 2000);   // UNO restarts on connect
+  } catch (err) {
+    if (err.name === "NotFoundError") return say("No port was picked.");
+    say("Couldn't open the port. Close the Serial Monitor and face_mirror.py, then try again.");
+  }
+};
+function lostUsb() {
+  ready = false; $("bUsb").disabled = false;
+  try { writer.releaseLock(); port.close().catch(() => {}); } catch {}
+  say("The Arduino was unplugged. Connect it again.");
+}
+function toBytes(g) {
+  if (cfg.mirror) g = g.map(r => [...r].reverse());
+  for (let i = 0; i < cfg.rotate; i++) g = g[0].map((_, x) => g.map(r => r[x]).reverse());
+  return g.map(r => r.reduce((n, on) => n << 1 | on, 0));
+}
+function sendLed(g, now) {
+  if (!ready || writing || now - lastSent < 0.03) return;
+  const rows = toBytes(g), id = rows.join();
+  if (id === lastKey && now - lastSent < 0.3) return;
+  lastKey = id; lastSent = now; writing = true;
+  writer.write(new Uint8Array([0xA5, 0x5A, ...rows, rows.reduce((a, b) => a ^ b, 0)]))
+    .catch(lostUsb).finally(() => { writing = false; });
+}
+const led2d = $("led").getContext("2d");
+function drawLedPreview(g) {
+  led2d.clearRect(0, 0, 180, 180);
+  g.forEach((row, y) => row.forEach((on, x) => {
+    led2d.fillStyle = on ? COLOURS[cfg.colour] : "#241718";
+    led2d.beginPath(); led2d.arc(20 + x * 20, 20 + y * 20, 7.5, 0, 7); led2d.fill();
+  }));
+}
+
+/* ---------- drawing ---------- */
+function drawGhost(now) {
+  const g = ghost, t = now - g.since;
+  ghostMesh.visible = g.state !== "led";
+  if (!ghostMesh.visible) return;
+  const p = g.state === "leaving" ? clamp(t / JUMP) : g.state === "returning" ? 1 - clamp(t / JUMP) : 0;
+  const held = g.state === "held" || g.state === "returning" || g.state === "leaving";
+  const foot = Math.floor(now * (held ? 11 : 3)) % 2;
+  if (held) g.look = Math.floor(now * 3) % 2 ? 1 : -1;
+  else if (hand.seen) g.look = Math.abs(hand.x - g.x) < 1.5 ? 0 : Math.sign(hand.x - g.x);
+  else g.look = Math.round(Math.sin(now * 0.7));
+  const s = sprite({ look: g.look, eyes: now > g.blinkAt ? "blink" : "open", mouth: held, foot });
+
+  ghostMesh.position.set(g.x, g.y, 0);
+  ghostMesh.rotation.set(Math.sin(now * 1.1) * 0.12, (held ? g.swing * 0.8 : Math.sin(now * 0.8) * 0.35) * (1 - p), 0);
+  const ex = cfg.side * (halfW + 0.6) - g.x;
+  Q.identity();
+  for (let i = 0; i < COUNT; i++) {
+    const layer = Math.floor(i / 64), r = Math.floor(i / 8) % 8, c = i % 8;
+    const hole = !s[r][c] && r > 1 && r < 7;     // eyes and mouth: solid black pixels on the front
+    let on = s[r][c] || hole ? 1 : 0;
+    ghostMesh.setColorAt(i, hole && layer === 0 ? COL.set("#050102") : COL.copy(tint));
+    if (layer !== 1 && (r === 0 || r === 1) && (c === (r ? 1 : 2) || c === (r ? 6 : 5))) on = 0;  // rounder head
+    // lower rows trail behind when he swings
+    const down = r / 7;
+    let x = (c - 3.5) * CELL + Math.sin(g.swing) * r * CELL * 0.95 + Math.sin(now * 5 + r * 0.8) * 0.06 * down;
+    let y = (3.5 - r) * CELL + (1 - Math.cos(g.swing)) * r * CELL * 0.6;
+    let z = (1 - layer) * CELL;
+    if (p > 0) {                                // pixels stream off through the screen edge
+      const delay = (cfg.side > 0 ? 7 - c : c) / 7 * 0.5 + noise[i] * 0.15;
+      const q = clamp((p * 1.65 - delay)); const e = q * q;
+      x = lerp(x, ex, e); y = lerp(y, (noise[i] - 0.5) * 1.2, e) + Math.sin(q * Math.PI) * (noise[(i * 7) % COUNT] - 0.5) * 3;
+      on *= q >= 1 ? 0 : 1 - q * 0.5;
+    }
+    ghostMesh.setMatrixAt(i, M.compose(P.set(x, y, z), Q, S.setScalar(on || 0.0001)));
+  }
+  ghostMesh.instanceMatrix.needsUpdate = ghostMesh.instanceColor.needsUpdate = true;
+}
+function drawWall(now, dt) {
+  const g = ghost, here = g.state !== "led";
+  gridFade = lerp(gridFade, here ? 1 : 0.25, 1 - Math.exp(-(here ? 6 : 4) * dt));
+  const gx = g.x * 1.2, gy = g.y * 1.2;
+  for (let i = 0; i < dots.length; i++) {
+    const d = dots[i];
+    let v = 0.035 * gridFade;
+    if (here) v += 0.5 * Math.exp(-((d.x - gx) ** 2 + (d.y - gy) ** 2) / 14) * gridFade;
+    for (const r of ripples) {
+      const age = now - r.t; if (age > 1.6) continue;
+      const off = Math.hypot(d.x - r.x * 1.2, d.y - r.y * 1.2) - age * 26;
+      v += Math.exp(-off * off / 3) * (1 - age / 1.6) * 0.9;
+    }
+    wall.setColorAt(i, COL.copy(tint).multiplyScalar(v));
+  }
+  wall.instanceColor.needsUpdate = true;
+}
+function drawTips() {
+  const show = hand.seen && !hand.mouse;
+  tips.forEach((m, i) => {
+    m.visible = show; if (!show) return;
+    const p = i ? hand.b : hand.a;
+    m.position.set(p[0], p[1], 1.2);
+    m.scale.setScalar(hand.down ? 0.7 : 1);
+    m.material.opacity = hand.down ? 1 : 0.55;
+  });
+}
+
+addEventListener("keydown", e => {
+  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase(), now = time();
+  if (k === "h") document.body.classList.toggle("clean");
+  else if (k === "f") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  else if (k === "s") { cfg.side *= -1; say(`Matrix is on the ${cfg.side > 0 ? "right" : "left"} of the laptop.`); }
+  else if (k === "c") { cfg.colour = (cfg.colour + 1) % COLOURS.length; applyColour(); }
+  else if (k === "r") cfg.rotate = (cfg.rotate + 1) % 4;
+  else if (k === "m") cfg.mirror = !cfg.mirror;
+  else if (k === " ") {
+    if (e.target.tagName === "BUTTON") e.target.blur();
+    e.preventDefault();
+    if (ghost.state === "led") comeBack(now);
+    else if (ghost.state === "free" || ghost.state === "held") leave(now);
+  }
+  save();
+});
+
+let last = time();
+renderer.setAnimationLoop(() => {
+  const now = time(), dt = Math.min(0.05, now - last); last = now;
+  try { readHand(now); } catch (err) { tracker = null; hand.mouse = true; $("bCam").disabled = false; say("Hand tracking stopped: " + err.message); }
+  update(now, dt);
+  const frame = ledFrame(now);
+  sendLed(frame, now);
+  if (!document.body.classList.contains("clean")) drawLedPreview(frame);
+  drawGhost(now); drawWall(now, dt); drawTips();
+  composer.render();
+});
+window.ghostDebug = { ghost, hand, ledFrame, toBytes };
+</script>
+</body>
+</html>
