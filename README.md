@@ -1,5 +1,7 @@
 # Ghost Escape 👻
 
+**Live demo:** https://ghost-escape-dusky.vercel.app
+
 A pixel ghost lives inside your laptop screen. Pinch him with your bare hand, drag him off the edge, and he jumps into a real 8×8 LED matrix sitting beside it. Pinch near the edge again to pull him back.
 
 It runs live, using a webcam, a browser page and an Arduino UNO.
